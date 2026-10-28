@@ -35,8 +35,11 @@ struct Bigram: Hashable {
 /// what exists there (at time of writing).
 public class CLIPTokenizer {
 
+    /// Matched per Unicode scalar, like the Python `regex` module and Hugging
+    /// Face `tokenizers` (Swift's default is per grapheme cluster).
     let pattern =
         #/<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+/#
+        .matchingSemantics(.unicodeScalar)
     let bpeRanks: [Bigram: Int]
     let vocabulary: [String: Int]
 
@@ -130,19 +133,45 @@ public class CLIPTokenizer {
     }
 
     public func tokenize(text: String) -> [Int32] {
-        // Lower case cleanup and split according to self.pat. Hugging Face does
-        // a much more thorough job here but this should suffice for 95% of
-        // cases.
+        // Hugging Face's CLIPTokenizer normalization: NFC, collapse whitespace
+        // runs to one space, lowercase (in that order).
+        let clean = text.precomposedStringWithCanonicalMapping
+            .replacing(#/\s+/#.matchingSemantics(.unicodeScalar), with: " ")
+            .lowercased()
 
-        let clean = text.lowercased().replacing(#/\s+/#, with: " ")
-        let tokens = clean.matches(of: pattern).map { $0.description }
+        let words = clean.matches(of: pattern).map { String(clean[$0.range]) }
 
-        // Split the tokens according to the byte-pair merge file
-        let bpeTokens = tokens.flatMap { bpe(text: String($0)) }
+        // Byte-level BPE: each word's UTF-8 bytes become printable characters
+        // (`bytes_to_unicode`), so every character -- "é", "—", emoji -- has
+        // vocabulary entries instead of being dropped. Printable ASCII maps to
+        // itself, so ASCII words are unchanged.
+        let bpeTokens = words.flatMap { word in
+            bpe(text: word.utf8.map { Self.byteEncoder[Int($0)] }.joined())
+        }
 
-        // Map to token ids and return
+        // Map to token ids and return. After the byte-level step every symbol
+        // is in the vocabulary; a miss would mean a corrupt vocab.json.
         let result = [bosToken] + bpeTokens.compactMap { vocabulary[$0] } + [eosToken]
 
         return result.map { Int32($0) }
     }
+
+    /// GPT-2/CLIP `bytes_to_unicode`: printable Latin-1 bytes map to themselves,
+    /// the rest to U+0100 onward, so every byte is one visible, non-combining
+    /// character (one grapheme, which `bpe(text:)` relies on).
+    static let byteEncoder: [String] = {
+        var bytes = Array(33 ... 126) + Array(161 ... 172) + Array(174 ... 255)
+        var codePoints = bytes
+        var next = 0
+        for byte in 0 ..< 256 where !bytes.contains(byte) {
+            bytes.append(byte)
+            codePoints.append(256 + next)
+            next += 1
+        }
+        var table = [String](repeating: "", count: 256)
+        for (byte, codePoint) in zip(bytes, codePoints) {
+            table[byte] = String(Character(Unicode.Scalar(UInt32(codePoint))!))
+        }
+        return table
+    }()
 }
