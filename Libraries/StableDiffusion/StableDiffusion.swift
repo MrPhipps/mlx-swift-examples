@@ -369,7 +369,7 @@ open class StableDiffusionBase: StableDiffusion, TextToImageGenerator {
             padding: parameters.textPadding)
 
         // A fresh instance per run: PLMS keeps per-run history.
-        let sampler = parameters.sampler.map(makeSampler) ?? self.sampler
+        let sampler = parameters.sampler.map { makeSampler($0) } ?? self.sampler
 
         let shape = [parameters.imageCount] + parameters.latentSize + [autoencoder.latentChannels]
         let xt: MLXArray
@@ -387,28 +387,21 @@ open class StableDiffusionBase: StableDiffusion, TextToImageGenerator {
             steps: parameters.steps, cfgWeight: parameters.cfgWeight, sampler: sampler)
     }
 
-    /// How many denoising steps `parameters.steps` really runs with
-    /// `parameters.sampler` (CompVis DDIM/PLMS run 500 when asked for 437).
-    /// An init-image `skipSteps` counts against this length.
-    public func scheduleLength(parameters: EvaluateParameters) -> Int {
-        (parameters.sampler.map(makeSampler) ?? sampler).scheduleLength(steps: parameters.steps)
-    }
-
-    /// Init-image generation, Disco Diffusion style: the full `parameters.steps`
-    /// schedule with its first `skipSteps` steps dropped (`skip_timesteps`). The
-    /// image's VAE latent (posterior mean) is noised to the first step that runs,
-    /// and the remaining steps run from there.
+    /// Init-image generation, Disco Diffusion style: exactly `parameters.steps`
+    /// steps (DDIM/PLMS use `exactDDIMTimesteps`, as the notebook's respacing
+    /// does) with the first `skipSteps` dropped (`skip_timesteps`). The image's
+    /// VAE latent (posterior mean) is noised to the first step that runs, and
+    /// the remaining `steps - skipSteps` steps run from there.
     ///
     /// - Parameters:
     ///   - image: `[H, W, 3]` in `-1 ... 1`, the output size.
-    ///   - skipSteps: `0 ..< scheduleLength(parameters:)`.
+    ///   - skipSteps: `0 ..< parameters.steps`.
     public func generateLatents(image: MLXArray, parameters: EvaluateParameters, skipSteps: Int)
         -> DenoiseIterator
     {
-        let length = scheduleLength(parameters: parameters)
         precondition(
-            (0 ..< length).contains(skipSteps),
-            "skipSteps \(skipSteps) outside 0..<\(length)")
+            (0 ..< parameters.steps).contains(skipSteps),
+            "skipSteps \(skipSteps) outside 0..<\(parameters.steps)")
 
         MLXRandom.seed(parameters.seed)
 
@@ -418,7 +411,7 @@ open class StableDiffusionBase: StableDiffusion, TextToImageGenerator {
             padding: parameters.textPadding)
 
         // A fresh instance per run: PLMS keeps per-run history.
-        let sampler = parameters.sampler.map(makeSampler) ?? self.sampler
+        let sampler = parameters.sampler.map { makeSampler($0, spacing: .exact) } ?? self.sampler
 
         var (x0, _) = autoencoder.encode(image.asType(dType)[.newAxis])
         x0 = broadcast(x0, to: [parameters.imageCount] + x0.shape.dropFirst())
@@ -433,12 +426,12 @@ open class StableDiffusionBase: StableDiffusion, TextToImageGenerator {
             skip: skipSteps)
     }
 
-    func makeSampler(_ kind: SamplerKind) -> SimpleEulerSampler {
+    func makeSampler(_ kind: SamplerKind, spacing: DDIMSpacing = .compVisStride) -> SimpleEulerSampler {
         switch kind {
         case .euler: SimpleEulerSampler(configuration: diffusionConfiguration)
         case .eulerAncestral: SimpleEulerAncestralSampler(configuration: diffusionConfiguration)
-        case .ddim(let eta): DDIMSampler(configuration: diffusionConfiguration, eta: eta)
-        case .plms: PLMSSampler(configuration: diffusionConfiguration)
+        case .ddim(let eta): DDIMSampler(configuration: diffusionConfiguration, eta: eta, spacing: spacing)
+        case .plms: PLMSSampler(configuration: diffusionConfiguration, spacing: spacing)
         }
     }
 

@@ -83,12 +83,6 @@ class SimpleEulerSampler {
         return Array(zip(steps, steps[1...]).dropFirst(skip))
     }
 
-    /// How many denoising steps `timeSteps(steps:)` really yields (CompVis DDIM
-    /// can yield more than asked), not counting PLMS's correction visit.
-    public func scheduleLength(steps: Int) -> Int {
-        steps
-    }
-
     open func step(epsPred: MLXArray, xt: MLXArray, t: MLXArray, tPrev: MLXArray) -> MLXArray {
         let dtype = epsPred.dtype
         let sigma = sigmas(t).asType(dtype)
@@ -138,12 +132,38 @@ func compVisDDIMTimesteps(steps: Int, trainSteps: Int) -> [Int] {
 /// working directly in the variance-preserving `x_t` space the UNet sees. Timesteps are
 /// real training timesteps (passed to the UNet unshifted); `tPrev == 0` on the final
 /// step resolves to `alphas_cumprod[0]`, as CompVis's `ddim_alphas_prev` does.
+/// Exactly `steps` training timesteps, evenly spaced: `floor(i * T / steps) + 1`,
+/// descending. Equals `compVisDDIMTimesteps` when `steps` divides `T`; otherwise
+/// it runs `steps` steps where CompVis runs more (437 -> 500). Used for
+/// init-image runs, which follow the Disco notebook's exact step counts.
+func exactDDIMTimesteps(steps: Int, trainSteps: Int) -> [Int] {
+    precondition((1 ... trainSteps).contains(steps), "steps \(steps) outside 1...\(trainSteps)")
+    return (0 ..< steps).map { $0 * trainSteps / steps + 1 }.reversed()
+}
+
+/// How DDIM/PLMS pick their training timesteps.
+enum DDIMSpacing {
+    /// CompVis `make_ddim_timesteps(uniform)` -- txt2img, matching CompVis scripts.
+    case compVisStride
+    /// `exactDDIMTimesteps` -- init-image runs, matching the Disco notebook.
+    case exact
+}
+
 class DDIMSampler: SimpleEulerSampler {
     let eta: Float
+    let spacing: DDIMSpacing
 
-    init(configuration: DiffusionConfiguration, eta: Float) {
+    init(configuration: DiffusionConfiguration, eta: Float, spacing: DDIMSpacing = .compVisStride) {
         self.eta = eta
+        self.spacing = spacing
         super.init(configuration: configuration)
+    }
+
+    func ddimTimesteps(steps: Int) -> [Int] {
+        switch spacing {
+        case .compVisStride: compVisDDIMTimesteps(steps: steps, trainSteps: alphasCumprod.count)
+        case .exact: exactDDIMTimesteps(steps: steps, trainSteps: alphasCumprod.count)
+        }
     }
 
     override var maxTime: Int {
@@ -160,15 +180,11 @@ class DDIMSampler: SimpleEulerSampler {
     override func timeSteps(steps: Int, start: Int? = nil, skip: Int = 0, dType: DType = .float32)
         -> [(MLXArray, MLXArray)]
     {
-        let ts = compVisDDIMTimesteps(steps: steps, trainSteps: alphasCumprod.count)
+        let ts = ddimTimesteps(steps: steps)
         let prevs = Array(ts.dropFirst()) + [0]
         return zip(ts, prevs).dropFirst(skip).map {
             (MLXArray(Float($0)).asType(dType), MLXArray(Float($1)).asType(dType))
         }
-    }
-
-    override func scheduleLength(steps: Int) -> Int {
-        compVisDDIMTimesteps(steps: steps, trainSteps: alphasCumprod.count).count
     }
 
     /// `q(x_t | x_0)` at a real training timestep, indexed like `alphaBar(t)`
@@ -218,8 +234,8 @@ final class PLMSSampler: DDIMSampler {
     private var firstStep: (eps: MLXArray, xt: MLXArray, t: MLXArray, tPrev: MLXArray)?
     private var calls = 0
 
-    init(configuration: DiffusionConfiguration) {
-        super.init(configuration: configuration, eta: 0)
+    init(configuration: DiffusionConfiguration, spacing: DDIMSpacing = .compVisStride) {
+        super.init(configuration: configuration, eta: 0, spacing: spacing)
     }
 
     override func timeSteps(steps: Int, start: Int? = nil, skip: Int = 0, dType: DType = .float32)
