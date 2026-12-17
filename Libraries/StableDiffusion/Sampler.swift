@@ -70,15 +70,23 @@ class SimpleEulerSampler {
         interpolate(y: sigmas, xNew: t)
     }
 
-    public func timeSteps(steps: Int, start: Int? = nil, dType: DType = .float32) -> [(
-        MLXArray, MLXArray
-    )] {
+    /// `(t, tPrev)` pairs for `steps` steps. `skip` drops the first `skip` pairs
+    /// (Disco `skip_timesteps`): an init-image run starts at the first kept pair.
+    public func timeSteps(steps: Int, start: Int? = nil, skip: Int = 0, dType: DType = .float32)
+        -> [(MLXArray, MLXArray)]
+    {
         let start = start ?? (sigmas.count - 1)
         precondition(0 < start)
         precondition(start <= sigmas.count - 1)
         let steps = MLX.linspace(start, 0, count: steps + 1).asType(dType)
 
-        return Array(zip(steps, steps[1...]))
+        return Array(zip(steps, steps[1...]).dropFirst(skip))
+    }
+
+    /// How many denoising steps `timeSteps(steps:)` really yields (CompVis DDIM
+    /// can yield more than asked), not counting PLMS's correction visit.
+    public func scheduleLength(steps: Int) -> Int {
+        steps
     }
 
     open func step(epsPred: MLXArray, xt: MLXArray, t: MLXArray, tPrev: MLXArray) -> MLXArray {
@@ -149,12 +157,26 @@ class DDIMSampler: SimpleEulerSampler {
         MLXRandom.normal(shape, key: key).asType(dType)
     }
 
-    override func timeSteps(steps: Int, start: Int? = nil, dType: DType = .float32) -> [(
-        MLXArray, MLXArray
-    )] {
+    override func timeSteps(steps: Int, start: Int? = nil, skip: Int = 0, dType: DType = .float32)
+        -> [(MLXArray, MLXArray)]
+    {
         let ts = compVisDDIMTimesteps(steps: steps, trainSteps: alphasCumprod.count)
         let prevs = Array(ts.dropFirst()) + [0]
-        return zip(ts, prevs).map { (MLXArray(Float($0)).asType(dType), MLXArray(Float($1)).asType(dType)) }
+        return zip(ts, prevs).dropFirst(skip).map {
+            (MLXArray(Float($0)).asType(dType), MLXArray(Float($1)).asType(dType))
+        }
+    }
+
+    override func scheduleLength(steps: Int) -> Int {
+        compVisDDIMTimesteps(steps: steps, trainSteps: alphasCumprod.count).count
+    }
+
+    /// `q(x_t | x_0)` at a real training timestep, indexed like `alphaBar(t)`
+    /// (the base class's sigma table is offset by one).
+    override func addNoise(x: MLXArray, t: MLXArray, key: MLXArray? = nil) -> MLXArray {
+        let noise = MLXRandom.normal(x.shape, key: key)
+        let a = alphaBar(t)
+        return (a.sqrt() * x + (1 - a).sqrt() * noise).asType(x.dtype)
     }
 
     func alphaBar(_ t: MLXArray) -> MLXArray {
@@ -200,10 +222,11 @@ final class PLMSSampler: DDIMSampler {
         super.init(configuration: configuration, eta: 0)
     }
 
-    override func timeSteps(steps: Int, start: Int? = nil, dType: DType = .float32) -> [(
-        MLXArray, MLXArray
-    )] {
-        let pairs = super.timeSteps(steps: steps, start: start, dType: dType)
+    override func timeSteps(steps: Int, start: Int? = nil, skip: Int = 0, dType: DType = .float32)
+        -> [(MLXArray, MLXArray)]
+    {
+        // Skip first, then insert the correction visit after the first kept step.
+        let pairs = super.timeSteps(steps: steps, start: start, skip: skip, dType: dType)
         guard let first = pairs.first else { return pairs }
         // Correction visit: the UNet runs at CompVis's `t_next` (the next timestep,
         // or the same one for a single-step run) on the provisional x_{t_next}.
