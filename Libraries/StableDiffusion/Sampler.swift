@@ -128,16 +128,14 @@ func compVisDDIMTimesteps(steps: Int, trainSteps: Int) -> [Int] {
     return Array(stride(from: 0, to: trainSteps, by: c).map { $0 + 1 }.reversed())
 }
 
-/// DDIM (Song et al. 2020) as implemented by CompVis `ldm.models.diffusion.ddim.DDIMSampler`,
-/// working directly in the variance-preserving `x_t` space the UNet sees. Timesteps are
-/// real training timesteps (passed to the UNet unshifted); `tPrev == 0` on the final
-/// step resolves to `alphas_cumprod[0]`, as CompVis's `ddim_alphas_prev` does.
 /// Exactly `steps` training timesteps, evenly spaced: `floor(i * T / steps) + 1`,
 /// descending. Equals `compVisDDIMTimesteps` when `steps` divides `T`; otherwise
 /// it runs `steps` steps where CompVis runs more (437 -> 500). Used for
 /// init-image runs, which follow the Disco notebook's exact step counts.
+/// At most `T - 1` steps: at `T` the top timestep would be `T`, past the
+/// `alphas_cumprod` table (callers reject larger counts with a typed error).
 func exactDDIMTimesteps(steps: Int, trainSteps: Int) -> [Int] {
-    precondition((1 ... trainSteps).contains(steps), "steps \(steps) outside 1...\(trainSteps)")
+    precondition((1 ..< trainSteps).contains(steps), "steps \(steps) outside 1..<\(trainSteps)")
     return (0 ..< steps).map { $0 * trainSteps / steps + 1 }.reversed()
 }
 
@@ -149,6 +147,10 @@ enum DDIMSpacing {
     case exact
 }
 
+/// DDIM (Song et al. 2020) as implemented by CompVis `ldm.models.diffusion.ddim.DDIMSampler`,
+/// working directly in the variance-preserving `x_t` space the UNet sees. Timesteps are
+/// real training timesteps (passed to the UNet unshifted); `tPrev == 0` on the final
+/// step resolves to `alphas_cumprod[0]`, as CompVis's `ddim_alphas_prev` does.
 class DDIMSampler: SimpleEulerSampler {
     let eta: Float
     let spacing: DDIMSpacing
