@@ -30,12 +30,12 @@ public struct DenoiseIterator: Sequence, IteratorProtocol {
     init(
         sd: StableDiffusion, xt: MLXArray, t: Int, conditioning: MLXArray, steps: Int,
         cfgWeight: Float, textTime: (MLXArray, MLXArray)? = nil,
-        sampler: SimpleEulerSampler? = nil
+        sampler: SimpleEulerSampler? = nil, skip: Int = 0
     ) {
         self.sd = sd
         let sampler = sampler ?? sd.sampler
         self.sampler = sampler
-        self.steps = sampler.timeSteps(steps: steps, start: t, dType: sd.dType)
+        self.steps = sampler.timeSteps(steps: steps, start: t, skip: skip, dType: sd.dType)
         self.i = 0
         self.xt = xt
         self.conditioning = conditioning
@@ -369,7 +369,7 @@ open class StableDiffusionBase: StableDiffusion, TextToImageGenerator {
             padding: parameters.textPadding)
 
         // A fresh instance per run: PLMS keeps per-run history.
-        let sampler = parameters.sampler.map(makeSampler) ?? self.sampler
+        let sampler = parameters.sampler.map { makeSampler($0) } ?? self.sampler
 
         let shape = [parameters.imageCount] + parameters.latentSize + [autoencoder.latentChannels]
         let xt: MLXArray
@@ -387,12 +387,51 @@ open class StableDiffusionBase: StableDiffusion, TextToImageGenerator {
             steps: parameters.steps, cfgWeight: parameters.cfgWeight, sampler: sampler)
     }
 
-    func makeSampler(_ kind: SamplerKind) -> SimpleEulerSampler {
+    /// Init-image generation, Disco Diffusion style: exactly `parameters.steps`
+    /// steps (DDIM/PLMS use `exactDDIMTimesteps`, as the notebook's respacing
+    /// does) with the first `skipSteps` dropped (`skip_timesteps`). The image's
+    /// VAE latent (posterior mean) is noised to the first step that runs, and
+    /// the remaining `steps - skipSteps` steps run from there.
+    ///
+    /// - Parameters:
+    ///   - image: `[H, W, 3]` in `-1 ... 1`, the output size.
+    ///   - skipSteps: `0 ..< parameters.steps`.
+    public func generateLatents(image: MLXArray, parameters: EvaluateParameters, skipSteps: Int)
+        -> DenoiseIterator
+    {
+        precondition(
+            (0 ..< parameters.steps).contains(skipSteps),
+            "skipSteps \(skipSteps) outside 0..<\(parameters.steps)")
+
+        MLXRandom.seed(parameters.seed)
+
+        let conditioning = conditionText(
+            text: parameters.prompt, imageCount: parameters.imageCount,
+            cfgWeight: parameters.cfgWeight, negativeText: parameters.negativePrompt,
+            padding: parameters.textPadding)
+
+        // A fresh instance per run: PLMS keeps per-run history.
+        let sampler = parameters.sampler.map { makeSampler($0, spacing: .exact) } ?? self.sampler
+
+        var (x0, _) = autoencoder.encode(image.asType(dType)[.newAxis])
+        x0 = broadcast(x0, to: [parameters.imageCount] + x0.shape.dropFirst())
+
+        let (firstT, _) = sampler.timeSteps(
+            steps: parameters.steps, skip: skipSteps, dType: dType)[0]
+        let xt = sampler.addNoise(x: x0, t: firstT).asType(dType)
+
+        return DenoiseIterator(
+            sd: self, xt: xt, t: sampler.maxTime, conditioning: conditioning,
+            steps: parameters.steps, cfgWeight: parameters.cfgWeight, sampler: sampler,
+            skip: skipSteps)
+    }
+
+    func makeSampler(_ kind: SamplerKind, spacing: DDIMSpacing = .compVisStride) -> SimpleEulerSampler {
         switch kind {
         case .euler: SimpleEulerSampler(configuration: diffusionConfiguration)
         case .eulerAncestral: SimpleEulerAncestralSampler(configuration: diffusionConfiguration)
-        case .ddim(let eta): DDIMSampler(configuration: diffusionConfiguration, eta: eta)
-        case .plms: PLMSSampler(configuration: diffusionConfiguration)
+        case .ddim(let eta): DDIMSampler(configuration: diffusionConfiguration, eta: eta, spacing: spacing)
+        case .plms: PLMSSampler(configuration: diffusionConfiguration, spacing: spacing)
         }
     }
 

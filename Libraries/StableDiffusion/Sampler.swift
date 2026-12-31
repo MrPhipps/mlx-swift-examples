@@ -70,15 +70,17 @@ class SimpleEulerSampler {
         interpolate(y: sigmas, xNew: t)
     }
 
-    public func timeSteps(steps: Int, start: Int? = nil, dType: DType = .float32) -> [(
-        MLXArray, MLXArray
-    )] {
+    /// `(t, tPrev)` pairs for `steps` steps. `skip` drops the first `skip` pairs
+    /// (Disco `skip_timesteps`): an init-image run starts at the first kept pair.
+    public func timeSteps(steps: Int, start: Int? = nil, skip: Int = 0, dType: DType = .float32)
+        -> [(MLXArray, MLXArray)]
+    {
         let start = start ?? (sigmas.count - 1)
         precondition(0 < start)
         precondition(start <= sigmas.count - 1)
         let steps = MLX.linspace(start, 0, count: steps + 1).asType(dType)
 
-        return Array(zip(steps, steps[1...]))
+        return Array(zip(steps, steps[1...]).dropFirst(skip))
     }
 
     open func step(epsPred: MLXArray, xt: MLXArray, t: MLXArray, tPrev: MLXArray) -> MLXArray {
@@ -126,16 +128,44 @@ func compVisDDIMTimesteps(steps: Int, trainSteps: Int) -> [Int] {
     return Array(stride(from: 0, to: trainSteps, by: c).map { $0 + 1 }.reversed())
 }
 
+/// Exactly `steps` training timesteps, evenly spaced: `floor(i * T / steps) + 1`,
+/// descending. Equals `compVisDDIMTimesteps` when `steps` divides `T`; otherwise
+/// it runs `steps` steps where CompVis runs more (437 -> 500). Used for
+/// init-image runs, which follow the Disco notebook's exact step counts.
+/// At most `T - 1` steps: at `T` the top timestep would be `T`, past the
+/// `alphas_cumprod` table (callers reject larger counts with a typed error).
+func exactDDIMTimesteps(steps: Int, trainSteps: Int) -> [Int] {
+    precondition((1 ..< trainSteps).contains(steps), "steps \(steps) outside 1..<\(trainSteps)")
+    return (0 ..< steps).map { $0 * trainSteps / steps + 1 }.reversed()
+}
+
+/// How DDIM/PLMS pick their training timesteps.
+enum DDIMSpacing {
+    /// CompVis `make_ddim_timesteps(uniform)` -- txt2img, matching CompVis scripts.
+    case compVisStride
+    /// `exactDDIMTimesteps` -- init-image runs, matching the Disco notebook.
+    case exact
+}
+
 /// DDIM (Song et al. 2020) as implemented by CompVis `ldm.models.diffusion.ddim.DDIMSampler`,
 /// working directly in the variance-preserving `x_t` space the UNet sees. Timesteps are
 /// real training timesteps (passed to the UNet unshifted); `tPrev == 0` on the final
 /// step resolves to `alphas_cumprod[0]`, as CompVis's `ddim_alphas_prev` does.
 class DDIMSampler: SimpleEulerSampler {
     let eta: Float
+    let spacing: DDIMSpacing
 
-    init(configuration: DiffusionConfiguration, eta: Float) {
+    init(configuration: DiffusionConfiguration, eta: Float, spacing: DDIMSpacing = .compVisStride) {
         self.eta = eta
+        self.spacing = spacing
         super.init(configuration: configuration)
+    }
+
+    func ddimTimesteps(steps: Int) -> [Int] {
+        switch spacing {
+        case .compVisStride: compVisDDIMTimesteps(steps: steps, trainSteps: alphasCumprod.count)
+        case .exact: exactDDIMTimesteps(steps: steps, trainSteps: alphasCumprod.count)
+        }
     }
 
     override var maxTime: Int {
@@ -149,12 +179,22 @@ class DDIMSampler: SimpleEulerSampler {
         MLXRandom.normal(shape, key: key).asType(dType)
     }
 
-    override func timeSteps(steps: Int, start: Int? = nil, dType: DType = .float32) -> [(
-        MLXArray, MLXArray
-    )] {
-        let ts = compVisDDIMTimesteps(steps: steps, trainSteps: alphasCumprod.count)
+    override func timeSteps(steps: Int, start: Int? = nil, skip: Int = 0, dType: DType = .float32)
+        -> [(MLXArray, MLXArray)]
+    {
+        let ts = ddimTimesteps(steps: steps)
         let prevs = Array(ts.dropFirst()) + [0]
-        return zip(ts, prevs).map { (MLXArray(Float($0)).asType(dType), MLXArray(Float($1)).asType(dType)) }
+        return zip(ts, prevs).dropFirst(skip).map {
+            (MLXArray(Float($0)).asType(dType), MLXArray(Float($1)).asType(dType))
+        }
+    }
+
+    /// `q(x_t | x_0)` at a real training timestep, indexed like `alphaBar(t)`
+    /// (the base class's sigma table is offset by one).
+    override func addNoise(x: MLXArray, t: MLXArray, key: MLXArray? = nil) -> MLXArray {
+        let noise = MLXRandom.normal(x.shape, key: key)
+        let a = alphaBar(t)
+        return (a.sqrt() * x + (1 - a).sqrt() * noise).asType(x.dtype)
     }
 
     func alphaBar(_ t: MLXArray) -> MLXArray {
@@ -196,14 +236,15 @@ final class PLMSSampler: DDIMSampler {
     private var firstStep: (eps: MLXArray, xt: MLXArray, t: MLXArray, tPrev: MLXArray)?
     private var calls = 0
 
-    init(configuration: DiffusionConfiguration) {
-        super.init(configuration: configuration, eta: 0)
+    init(configuration: DiffusionConfiguration, spacing: DDIMSpacing = .compVisStride) {
+        super.init(configuration: configuration, eta: 0, spacing: spacing)
     }
 
-    override func timeSteps(steps: Int, start: Int? = nil, dType: DType = .float32) -> [(
-        MLXArray, MLXArray
-    )] {
-        let pairs = super.timeSteps(steps: steps, start: start, dType: dType)
+    override func timeSteps(steps: Int, start: Int? = nil, skip: Int = 0, dType: DType = .float32)
+        -> [(MLXArray, MLXArray)]
+    {
+        // Skip first, then insert the correction visit after the first kept step.
+        let pairs = super.timeSteps(steps: steps, start: start, skip: skip, dType: dType)
         guard let first = pairs.first else { return pairs }
         // Correction visit: the UNet runs at CompVis's `t_next` (the next timestep,
         // or the same one for a single-step run) on the provisional x_{t_next}.
